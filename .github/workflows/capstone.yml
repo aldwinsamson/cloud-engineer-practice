@@ -1,0 +1,142 @@
+name: Capstone CI/CD Pipeline
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "capstone/app/**"
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "capstone/app/**"
+
+env:
+  AWS_REGION:      ap-southeast-1
+  ECR_REPOSITORY:  capstone-app
+  IMAGE_TAG:       ${{ github.sha }}
+
+jobs:
+
+  # ==========================================
+  # JOB 1 - Run tests
+  # ==========================================
+  test:
+    name: Run Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install test dependencies
+        run: pip install pytest
+
+      - name: Run all tests
+        run: |
+          cd capstone/app
+          python -m pytest test_app.py -v --tb=short
+
+      - name: Confirm tests passed
+        run: echo "All 11 tests passed!"
+
+  # ==========================================
+  # JOB 2 - Build and push Docker image to ECR
+  # Only runs when code is merged to main
+  # Only runs after tests pass
+  # ==========================================
+  build-and-push:
+    name: Build and Push to ECR
+    runs-on: ubuntu-latest
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    outputs:
+      image-tag: ${{ steps.set-tag.outputs.tag }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set image tag output
+        id: set-tag
+        run: echo "tag=${{ github.sha }}" >> $GITHUB_OUTPUT
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Create ECR repository if not exists
+        run: |
+          aws ecr describe-repositories \
+            --repository-names ${{ env.ECR_REPOSITORY }} \
+            --region ${{ env.AWS_REGION }} \
+          || aws ecr create-repository \
+            --repository-name ${{ env.ECR_REPOSITORY }} \
+            --region ${{ env.AWS_REGION }}
+
+      - name: Build Docker image
+        run: |
+          docker build \
+            --build-arg APP_VERSION=${{ env.IMAGE_TAG }} \
+            -t ${{ env.ECR_REPOSITORY }}:${{ env.IMAGE_TAG }} \
+            -t ${{ env.ECR_REPOSITORY }}:latest \
+            ./capstone/app
+
+      - name: Push image to ECR with commit tag
+        run: |
+          ECR_URI=${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com
+
+          docker tag \
+            ${{ env.ECR_REPOSITORY }}:${{ env.IMAGE_TAG }} \
+            $ECR_URI/${{ env.ECR_REPOSITORY }}:${{ env.IMAGE_TAG }}
+
+          docker tag \
+            ${{ env.ECR_REPOSITORY }}:latest \
+            $ECR_URI/${{ env.ECR_REPOSITORY }}:latest
+
+          docker push $ECR_URI/${{ env.ECR_REPOSITORY }}:${{ env.IMAGE_TAG }}
+          docker push $ECR_URI/${{ env.ECR_REPOSITORY }}:latest
+
+      - name: Print image details
+        run: |
+          echo "Image pushed to ECR:"
+          echo "${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com/${{ env.ECR_REPOSITORY }}:${{ env.IMAGE_TAG }}"
+
+  # ==========================================
+  # JOB 3 - Summary
+  # Always runs so you always get a report
+  # ==========================================
+  summary:
+    name: Pipeline Summary
+    runs-on: ubuntu-latest
+    needs: [test, build-and-push]
+    if: always()
+
+    steps:
+      - name: Print full summary
+        run: |
+          echo "============================================"
+          echo "CAPSTONE PIPELINE COMPLETE"
+          echo "============================================"
+          echo "Repository:  ${{ github.repository }}"
+          echo "Branch:      ${{ github.ref_name }}"
+          echo "Commit:      ${{ github.sha }}"
+          echo "Triggered:   ${{ github.actor }}"
+          echo "--------------------------------------------"
+          echo "Test result:  ${{ needs.test.result }}"
+          echo "Build result: ${{ needs.build-and-push.result }}"
+          echo "============================================"
